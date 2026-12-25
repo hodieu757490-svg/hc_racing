@@ -9,6 +9,7 @@ local LastRaces = {}
 local NotFinished = {}
 local RaceVehicles = {}
 local JoiningPlayers = {}
+local JoiningSourceMap = {}
 local PlayerRaceMap = {}
 local SyncPending = {}
 local RaceSessionTokens = {}
@@ -199,6 +200,18 @@ local function isPlayerEligibleToRace(player)
     return true
 end
 
+local function getRacerSource(r, cid)
+    if r and r.Source and GetPlayerName(r.Source) then
+        return r.Source
+    end
+    local rp = QBCore.Functions.GetPlayerByCitizenId(cid)
+    local src = rp and rp.PlayerData and rp.PlayerData.source or nil
+    if r and src then
+        r.Source = src
+    end
+    return src
+end
+
 local function buildSortedRacers(race)
     local list = {}
     local checkpoints = race.Checkpoints or {}
@@ -215,8 +228,7 @@ local function buildSortedRacers(race)
             end
             local nextCp = checkpoints[nextCpIdx]
             if nextCp and nextCp.coords then
-                local rp = QBCore.Functions.GetPlayerByCitizenId(cid)
-                local rSrc = rp and rp.PlayerData and rp.PlayerData.source
+                local rSrc = getRacerSource(r, cid)
                 if rSrc then
                     local ped = GetPlayerPed(rSrc)
                     if ped and ped ~= 0 then
@@ -372,12 +384,12 @@ local function broadcastRaceSync(RaceId, modeOverride, sound)
     for cid, r in pairs(race.Racers or {}) do
         -- Không gửi mode 'racing' đè lên màn hình Podium của người đã về đích sớm
         if not (mode == 'racing' and r.Finished == true) then
-            local player = QBCore.Functions.GetPlayerByCitizenId(cid)
-            if player and player.PlayerData and player.PlayerData.source then
+            local rSrc = getRacerSource(r, cid)
+            if rSrc then
                 local payload = {}
                 for k, v in pairs(basePayload) do payload[k] = v end
                 payload.racers = trimRacersForPlayer(allRacers, cid, mode)
-                TriggerClientEvent('hc_racing:client:SyncRaceUI', player.PlayerData.source, payload)
+                TriggerClientEvent('hc_racing:client:SyncRaceUI', rSrc, payload)
             end
         end
     end
@@ -481,6 +493,7 @@ local function finalizeRaceIfComplete(RaceId, forceFinish)
         race.Racers = {}
         race.Started = false
         race.Waiting = false
+        race.FinishedCount = 0
         race.GraceStarted = false
         race.GraceEndsAt = nil
         race.RaceEndsAt = nil
@@ -505,10 +518,9 @@ local function finalizeRaceIfComplete(RaceId, forceFinish)
         end
 
         if allFinished then
-            -- Xử lý những tay đua chưa kịp về đích khi hết Grace Timer (đánh dấu DNF & trả về vị trí cũ)
+            -- Xử lý những tay đua chưa kịp về đích khi hết Grace Timer / Time Limit (đánh dấu DNF & trả về vị trí cũ)
             for rCid, r in pairs(race.Racers) do
-                local rp = QBCore.Functions.GetPlayerByCitizenId(rCid)
-                local rSrc = rp and rp.PlayerData and rp.PlayerData.source or nil
+                local rSrc = getRacerSource(r, rCid)
                 if rSrc then
                     TriggerClientEvent('hc_racing:client:FinishGrace', rSrc, { active = false })
                 end
@@ -531,15 +543,8 @@ local function finalizeRaceIfComplete(RaceId, forceFinish)
                     RemoveRaceVehicle(RaceId, cid, true, 300)
                 end
             end
-            for rCid, _ in pairs(race.Racers) do
-                local rp = QBCore.Functions.GetPlayerByCitizenId(rCid)
-                if rp and rp.PlayerData and rp.PlayerData.source then
-                    local finishPayload = buildRaceSyncPayload(RaceId, 'results', 'finish', rCid)
-                    if finishPayload then
-                        TriggerClientEvent('hc_racing:client:SyncRaceUI', rp.PlayerData.source, finishPayload)
-                    end
-                end
-            end
+            -- Tính bảng xếp hạng 1 lần duy nhất rồi gửi Podium cho toàn bộ tay đua (tránh O(N^2) khi 100 người)
+            broadcastRaceSync(RaceId, 'results', 'finish')
             local podium = RaceResults[RaceId] or {}
             local names = {}
             for place = 1, 3 do
@@ -571,6 +576,7 @@ local function finalizeRaceIfComplete(RaceId, forceFinish)
             race.Racers = {}
             race.Started = false
             race.Waiting = false
+            race.FinishedCount = 0
             race.GraceStarted = false
             race.GraceEndsAt = nil
             race.RaceEndsAt = nil
@@ -623,9 +629,9 @@ local function startFinishGraceTimer(RaceId, winnerName)
             local rem = math.max(0, (rObj.GraceEndsAt or 0) - os.time())
             for cid, r in pairs(rObj.Racers or {}) do
                 if not r.Finished then
-                    local rp = QBCore.Functions.GetPlayerByCitizenId(cid)
-                    if rp and rp.PlayerData and rp.PlayerData.source then
-                        TriggerClientEvent('hc_racing:client:FinishGrace', rp.PlayerData.source, {
+                    local rSrc = getRacerSource(r, cid)
+                    if rSrc then
+                        TriggerClientEvent('hc_racing:client:FinishGrace', rSrc, {
                             active = true,
                             remaining = rem,
                             total = graceSecs,
@@ -680,15 +686,16 @@ local function startRaceSession(RaceId, src)
     local timeLimit = tonumber(Races[RaceId].TimeLimit) or 0
     AvailableRaces[AvailableKey].RaceData.Started = true
     AvailableRaces[AvailableKey].RaceData.Waiting = false
+    Races[RaceId].FinishedCount = 0
     Races[RaceId].GraceStarted = false
     Races[RaceId].GraceEndsAt = nil
     Races[RaceId].RaceEndsAt = timeLimit > 0 and (os.time() + countdown + timeLimit * 60) or nil
     broadcastRaceSync(RaceId, 'racing', nil)
     announceRace(('GIẢI ĐUA BẮT ĐẦU SAU %sS'):format(countdown))
-    for CitizenId, _ in pairs(Races[RaceId].Racers) do
-        local Player = QBCore.Functions.GetPlayerByCitizenId(CitizenId)
-        if Player ~= nil then
-            TriggerClientEvent('hc_racing:client:RaceCountdown', Player.PlayerData.source, countdown)
+    for CitizenId, r in pairs(Races[RaceId].Racers) do
+        local rSrc = getRacerSource(r, CitizenId)
+        if rSrc then
+            TriggerClientEvent('hc_racing:client:RaceCountdown', rSrc, countdown)
         end
     end
 
@@ -698,14 +705,16 @@ local function startRaceSession(RaceId, src)
             local race = Races[RaceId]
             if not race or not race.Started or RaceSessionTokens[RaceId] ~= sessionToken then return end
 
+            -- Server chủ động kết thúc giải khi hết TimeLimit (không phụ thuộc client gửi LeaveRace)
             for citizenId, racer in pairs(race.Racers) do
                 if not racer.Finished then
-                    local player = QBCore.Functions.GetPlayerByCitizenId(citizenId)
-                    if player then
-                        TriggerClientEvent('hc_racing:client:RaceTimeExpired', player.PlayerData.source)
+                    local rSrc = getRacerSource(racer, citizenId)
+                    if rSrc then
+                        TriggerClientEvent('QBCore:Notify', rSrc, Lang:t('error.race_time_expired'), 'error')
                     end
                 end
             end
+            finalizeRaceIfComplete(RaceId, true)
         end)
     end
 
@@ -768,12 +777,15 @@ local function openRaceRegistration(src, raceId)
             AnnouncedRaceId = nil
             TriggerClientEvent('hc_racing:client:RegistrationClosed', -1)
 
-            -- Chờ tối đa 4s cho các xe vừa bấm O ở giây cuối cùng spawn xong vào hàng chờ
+            -- Chờ động (tối đa 20s) để toàn bộ xe vừa bấm O ở giây cuối kịp spawn xong (kể cả 100 người dồn cuối)
             local waited = 0
-            while (#SpawnQueue > 0 or SpawnWorkerRunning) and waited < 4000 do
+            local maxWait = math.min(20000, math.max(5000, #SpawnQueue * 200 + 3000))
+            while (#SpawnQueue > 0 or SpawnWorkerRunning) and waited < maxWait do
                 Wait(100)
                 waited = waited + 100
             end
+            -- Đệm thêm 1.2s để client của tay đua cuối cùng kịp stream xe và ngồi vào ghế lái trước khi đếm ngược
+            Wait(1200)
 
             local raceObj = Races[selected.RaceId]
             if raceObj and raceObj.Waiting and not raceObj.Started then
@@ -812,10 +824,9 @@ local function endRaceByAdmin(src, targetRaceId)
         TriggerClientEvent('hc_racing:client:RegistrationClosed', -1)
     end
 
-    for citizenId, _ in pairs(race.Racers or {}) do
-        local player = QBCore.Functions.GetPlayerByCitizenId(citizenId)
-        if player then
-            local playerSource = player.PlayerData.source
+    for citizenId, r in pairs(race.Racers or {}) do
+        local playerSource = getRacerSource(r, citizenId)
+        if playerSource then
             PlayerRaceMap[playerSource] = nil
             TriggerClientEvent('hc_racing:client:FinishGrace', playerSource, { active = false })
             TriggerClientEvent('hc_racing:client:EndRace', playerSource, raceId)
@@ -834,6 +845,7 @@ local function endRaceByAdmin(src, targetRaceId)
     race.Racers = {}
     race.Started = false
     race.Waiting = false
+    race.FinishedCount = 0
     race.GraceStarted = false
     race.GraceEndsAt = nil
     race.RaceEndsAt = nil
@@ -935,90 +947,85 @@ end)
 -----------------------
 RegisterNetEvent('hc_racing:server:FinishPlayer', function(RaceData, TotalTime, TotalLaps, BestLap)
     local src = source
-    if type(RaceData) ~= 'table' or not RaceData.RaceId or not Races[RaceData.RaceId] then return end
+    local raceId = type(RaceData) == 'table' and RaceData.RaceId or RaceData
+    if not raceId or not Races[raceId] then return end
+    local race = Races[raceId]
+    if not race.Started then return end
+
     local player = QBCore.Functions.GetPlayer(src)
     if not player then return end
-    local racer = Races[RaceData.RaceId].Racers[player.PlayerData.citizenid]
-    if not racer or not racer.Finished or racer.FinishAwarded then return end
-    racer.FinishAwarded = true
-    local AvailableKey = GetOpenedRaceKey(RaceData.RaceId)
+    local citizenId = player.PlayerData.citizenid
+    local racer = race.Racers[citizenId]
+    if not racer or racer.FinishAwarded then return end
+
+    local AvailableKey = GetOpenedRaceKey(raceId)
     if not AvailableKey then return end
+
+    -- Gán thứ hạng tuần tự bằng bộ đếm tăng dần để 2 tay đua về sát nhau (photo-finish) không bao giờ trùng hạng hoặc mất TOP 1
+    racer.Finished = true
+    racer.FinishAwarded = true
+    race.FinishedCount = (race.FinishedCount or 0) + 1
+    local PlayersFinished = race.FinishedCount
+
     local RacerName = racer.RacerName
-    local PlayersFinished = 0
-    local AmountOfRacers = 0
+    local totalTimeNum = math.max(0, tonumber(TotalTime) or 0)
+    local bestLapNum = math.max(0, tonumber(BestLap) or 0)
+    local authLaps = tonumber(AvailableRaces[AvailableKey].Laps) or tonumber(TotalLaps) or 0
 
-    for k, v in pairs(Races[RaceData.RaceId].Racers) do
-        if v.Finished then
-            PlayersFinished = PlayersFinished + 1
-        end
-        AmountOfRacers = AmountOfRacers + 1
-    end
     local BLap = 0
-    if TotalLaps < 2 then
-        BLap = TotalTime
+    if authLaps < 2 then
+        BLap = totalTimeNum
     else
-        BLap = BestLap
+        BLap = bestLapNum > 0 and bestLapNum or totalTimeNum
     end
 
-    if LastRaces[RaceData.RaceId] ~= nil then
-        LastRaces[RaceData.RaceId][#LastRaces[RaceData.RaceId]+1] =  {
-            TotalTime = TotalTime,
-            BestLap = BLap,
-            Holder = RacerName
-        }
-    else
-        LastRaces[RaceData.RaceId] = {}
-        LastRaces[RaceData.RaceId][#LastRaces[RaceData.RaceId]+1] =  {
-            TotalTime = TotalTime,
-            BestLap = BLap,
-            Holder = RacerName
-        }
-    end
-    if Races[RaceData.RaceId].Records ~= nil and next(Races[RaceData.RaceId].Records) ~= nil then
-        if BLap < Races[RaceData.RaceId].Records.Time then
-            Races[RaceData.RaceId].Records = {
+    LastRaces[raceId] = LastRaces[raceId] or {}
+    LastRaces[raceId][#LastRaces[raceId] + 1] = {
+        TotalTime = totalTimeNum,
+        BestLap = BLap,
+        Holder = RacerName
+    }
+
+    if BLap > 0 then
+        local existingRecord = race.Records
+        local hasValidRecord = type(existingRecord) == 'table' and type(existingRecord.Time) == 'number' and existingRecord.Time > 0
+        if not hasValidRecord or BLap < existingRecord.Time then
+            race.Records = {
                 Time = BLap,
                 Holder = RacerName,
                 Avatar = racer.Avatar
             }
             MySQL.Async.execute('UPDATE race_tracks SET records = ? WHERE raceid = ?',
-                {json.encode(Races[RaceData.RaceId].Records), RaceData.RaceId})
+                {json.encode(race.Records), raceId})
         end
-    else
-        Races[RaceData.RaceId].Records = {
-            Time = BLap,
-            Holder = RacerName,
-            Avatar = racer.Avatar
-        }
-        MySQL.Async.execute('UPDATE race_tracks SET records = ? WHERE raceid = ?',
-            {json.encode(Races[RaceData.RaceId].Records), RaceData.RaceId})
     end
+
     racer.FinishPlace = PlayersFinished
-    racer.FinishTime = TotalTime
+    racer.FinishTime = totalTimeNum
     racer.BestLap = BLap
-    AvailableRaces[AvailableKey].RaceData = Races[RaceData.RaceId]
-    TriggerClientEvent('hc_racing:client:PlayerFinish', -1, RaceData.RaceId, PlayersFinished, RacerName)
-    RaceResults[RaceData.RaceId] = RaceResults[RaceData.RaceId] or {}
-    RaceResults[RaceData.RaceId][PlayersFinished] = {
+    AvailableRaces[AvailableKey].RaceData = race
+    TriggerClientEvent('hc_racing:client:PlayerFinish', -1, raceId, PlayersFinished, RacerName)
+    RaceResults[raceId] = RaceResults[raceId] or {}
+    RaceResults[raceId][PlayersFinished] = {
         name = RacerName,
-        citizenid = player and player.PlayerData.citizenid,
+        citizenid = citizenId,
         source = src,
         avatar = racer.Avatar,
-        time = TotalTime,
+        time = totalTimeNum,
         bestLap = BLap
     }
     if PlayersFinished <= 3 then rewardRacer(src, PlayersFinished) end
     PlayerRaceMap[src] = nil
     TriggerClientEvent('hc_racing:client:FinishGrace', src, { active = false })
     TriggerClientEvent('hc_racing:client:ReturnFromRace', src)
-    if player then RemoveRaceVehicle(RaceData.RaceId, player.PlayerData.citizenid, true, 300) end
-    local status = finalizeRaceIfComplete(RaceData.RaceId)
+    RemoveRaceVehicle(raceId, citizenId, true, 300)
+    local status = finalizeRaceIfComplete(raceId)
     if status == 'ongoing' then
         if PlayersFinished == 1 then
-            startFinishGraceTimer(RaceData.RaceId, RacerName)
+            startFinishGraceTimer(raceId, RacerName)
         end
-        local finishPayload = buildRaceSyncPayload(RaceData.RaceId, 'results', 'finish', player.PlayerData.citizenid)
-        broadcastRaceSync(RaceData.RaceId, 'racing', nil)
+        local finishPayload = buildRaceSyncPayload(raceId, 'results', 'finish', citizenId)
+        broadcastRaceSync(raceId, 'racing', nil)
         if finishPayload then
             TriggerClientEvent('hc_racing:client:SyncRaceUI', src, finishPayload)
         end
@@ -1062,23 +1069,30 @@ end)
 RegisterNetEvent('hc_racing:server:JoinAnnouncedRace', function()
     local src = source
     if not AnnouncedRaceId then
+        TriggerClientEvent('hc_racing:client:JoinRejected', src)
         return
     end
     local key = GetOpenedRaceKey(AnnouncedRaceId)
     local player = QBCore.Functions.GetPlayer(src)
-    if not key or not player then return end
+    if not key or not player then
+        TriggerClientEvent('hc_racing:client:JoinRejected', src)
+        return
+    end
     if GetCurrentRace(player.PlayerData.citizenid) then
         TriggerClientEvent('QBCore:Notify', src, 'Bạn đang ở trong một cuộc đua rồi.', 'error')
+        TriggerClientEvent('hc_racing:client:JoinRejected', src)
         return
     end
     if AvailableRaces[key].RaceData.Started then
         TriggerClientEvent('QBCore:Notify', src, 'Cuộc đua đã bắt đầu, không thể tham gia nữa.', 'error')
+        TriggerClientEvent('hc_racing:client:JoinRejected', src)
         return
     end
     local charinfo = player.PlayerData.charinfo or {}
     local racerName = ((charinfo.firstname or '') .. ' ' .. (charinfo.lastname or '')):gsub('^%s*(.-)%s*$', '%1')
     if racerName == '' then racerName = GetPlayerName(src) end
-    TriggerClientEvent('hc_racing:client:JoinAnnouncedRace', src, AvailableRaces[key], racerName)
+    -- Chỉ gửi RaceId gọn nhẹ thay vì gửi toàn bộ bảng AvailableRaces chứa 100 tay đua qua lại
+    TriggerClientEvent('hc_racing:client:JoinAnnouncedRace', src, { RaceId = AvailableRaces[key].RaceId }, racerName)
 end)
 
 RegisterNetEvent('hc_racing:server:CreateLapRace', function(RaceName, RacerName)
@@ -1109,7 +1123,24 @@ end)
 RegisterNetEvent('hc_racing:server:JoinRace', function(RaceData)
     local src = source
     local Player = QBCore.Functions.GetPlayer(src)
-    if not Player or type(RaceData) ~= 'table' or not RaceData.RaceData then return end
+    if not Player then return end
+
+    local RaceId = nil
+    local requestedName = nil
+    if type(RaceData) == 'table' then
+        RaceId = RaceData.RaceId or (type(RaceData.RaceData) == 'table' and RaceData.RaceData.RaceId) or nil
+        if not RaceId and type(RaceData.RaceData) == 'table' and RaceData.RaceData.RaceName then
+            RaceId = GetRaceId(RaceData.RaceData.RaceName)
+        end
+        requestedName = RaceData.RacerName
+    elseif type(RaceData) == 'string' then
+        RaceId = RaceData
+    end
+
+    if not RaceId then
+        TriggerClientEvent('hc_racing:client:JoinRejected', src)
+        return
+    end
 
     local citizenId = Player.PlayerData.citizenid
     if JoiningPlayers[citizenId] then
@@ -1119,40 +1150,53 @@ RegisterNetEvent('hc_racing:server:JoinRace', function(RaceData)
     local eligible, reason = isPlayerEligibleToRace(Player)
     if not eligible then
         TriggerClientEvent('QBCore:Notify', src, reason, 'error')
+        TriggerClientEvent('hc_racing:client:JoinRejected', src)
         return
     end
 
-    local RaceName = RaceData.RaceData.RaceName
-    local RaceId = GetRaceId(RaceName)
-    local AvailableKey = GetOpenedRaceKey(RaceData.RaceId)
-    if not AvailableKey or not Races[RaceData.RaceId] then
+    local AvailableKey = GetOpenedRaceKey(RaceId)
+    if not AvailableKey or not Races[RaceId] then
         TriggerClientEvent('QBCore:Notify', src, Lang:t('error.race_doesnt_exist'), 'error')
+        TriggerClientEvent('hc_racing:client:JoinRejected', src)
         return
     end
 
-    if Races[RaceData.RaceId].Started then
+    if Races[RaceId].Started then
         TriggerClientEvent('QBCore:Notify', src, 'Cuộc đua đã bắt đầu, không thể tham gia nữa.', 'error')
+        TriggerClientEvent('hc_racing:client:JoinRejected', src)
         return
     end
 
-    local requiredVehicle = AvailableRaces[AvailableKey].VehicleModel or 'all'
+    local avail = AvailableRaces[AvailableKey]
+    local requiredVehicle = avail.VehicleModel or 'all'
     requiredVehicle = tostring(requiredVehicle):lower():match('^%s*(.-)%s*$')
     if requiredVehicle == '' or requiredVehicle == 'all' then
         TriggerClientEvent('QBCore:Notify', src, 'Cuộc đua này chưa có model xe bắt buộc. Admin hãy thiết lập lại cuộc đua.', 'error')
+        TriggerClientEvent('hc_racing:client:JoinRejected', src)
         return
     end
-    if Races[RaceData.RaceId].Racers[citizenId] then
+    if Races[RaceId].Racers[citizenId] then
         TriggerClientEvent('QBCore:Notify', src, 'Bạn đã đăng ký cuộc đua này rồi.', 'error')
+        TriggerClientEvent('hc_racing:client:JoinRejected', src)
         return
     end
 
     local maxRacers = math.floor(tonumber(Config.MaxRacers) or 0)
-    if maxRacers > 0 and countRacers(Races[RaceData.RaceId]) >= maxRacers then
+    if maxRacers > 0 and countRacers(Races[RaceId]) >= maxRacers then
         TriggerClientEvent('QBCore:Notify', src, ('Cuộc đua đã đủ tối đa %s tay đua.'):format(maxRacers), 'error')
+        TriggerClientEvent('hc_racing:client:JoinRejected', src)
         return
     end
 
+    local charinfo = Player.PlayerData.charinfo or {}
+    local defaultName = ((charinfo.firstname or '') .. ' ' .. (charinfo.lastname or '')):gsub('^%s*(.-)%s*$', '%1')
+    if defaultName == '' then defaultName = GetPlayerName(src) or 'Tay đua' end
+    local racerName = tostring(requestedName or ''):gsub('^%s*(.-)%s*$', '%1')
+    if racerName == '' then racerName = defaultName end
+    local authoritativeLaps = tonumber(avail.Laps) or 0
+
     JoiningPlayers[citizenId] = true
+    JoiningSourceMap[src] = citizenId
 
     -- Xếp vào hàng đợi FIFO spawn tuần tự để 100+ người bấm O cùng lúc không gây sốc tick server
     local function processJoinJob(job)
@@ -1163,19 +1207,63 @@ RegisterNetEvent('hc_racing:server:JoinRace', function(RaceData)
         local jRacerName = job.racerName
         local jRequiredVehicle = job.requiredVehicle
 
-        if not GetPlayerName(jSrc) or not Races[jRaceId] or Races[jRaceId].Started or Races[jRaceId].Racers[jCid] then
-            JoiningPlayers[jCid] = nil
+        if not JoiningPlayers[jCid] then
+            JoiningSourceMap[jSrc] = nil
             return
         end
+
+        if not GetPlayerName(jSrc) then
+            JoiningPlayers[jCid] = nil
+            JoiningSourceMap[jSrc] = nil
+            return
+        end
+
+        if not Races[jRaceId] then
+            JoiningPlayers[jCid] = nil
+            JoiningSourceMap[jSrc] = nil
+            TriggerClientEvent('hc_racing:client:JoinRejected', jSrc)
+            return
+        end
+
+        if Races[jRaceId].Started then
+            JoiningPlayers[jCid] = nil
+            JoiningSourceMap[jSrc] = nil
+            TriggerClientEvent('QBCore:Notify', jSrc, 'Cuộc đua đã bắt đầu trước khi xe kịp xuất phát.', 'error')
+            TriggerClientEvent('hc_racing:client:JoinRejected', jSrc)
+            return
+        end
+
+        if Races[jRaceId].Racers[jCid] then
+            JoiningPlayers[jCid] = nil
+            JoiningSourceMap[jSrc] = nil
+            TriggerClientEvent('hc_racing:client:JoinRejected', jSrc)
+            return
+        end
+
         local jAvailableKey = GetOpenedRaceKey(jRaceId)
         if not jAvailableKey then
             JoiningPlayers[jCid] = nil
+            JoiningSourceMap[jSrc] = nil
+            TriggerClientEvent('hc_racing:client:JoinRejected', jSrc)
             return
         end
+
+        local jPlayer = QBCore.Functions.GetPlayer(jSrc)
+        local stillEligible, failReason = isPlayerEligibleToRace(jPlayer)
+        if not stillEligible then
+            JoiningPlayers[jCid] = nil
+            JoiningSourceMap[jSrc] = nil
+            TriggerClientEvent('QBCore:Notify', jSrc, failReason, 'error')
+            TriggerClientEvent('hc_racing:client:JoinRejected', jSrc)
+            return
+        end
+
         local limit = math.floor(tonumber(Config.MaxRacers) or 0)
         if limit > 0 and countRacers(Races[jRaceId]) >= limit then
             JoiningPlayers[jCid] = nil
+            JoiningSourceMap[jSrc] = nil
             TriggerClientEvent('QBCore:Notify', jSrc, ('Cuộc đua đã đủ tối đa %s tay đua.'):format(limit), 'error')
+            TriggerClientEvent('hc_racing:client:JoinRejected', jSrc)
             return
         end
 
@@ -1184,7 +1272,7 @@ RegisterNetEvent('hc_racing:server:JoinRace', function(RaceData)
             Races[CurrentRace].Racers[jCid] = nil
             RemoveRaceVehicle(CurrentRace, jCid, true)
             local prevStatus = finalizeRaceIfComplete(CurrentRace)
-            TriggerClientEvent('hc_racing:client:LeaveRace', jSrc, Races[CurrentRace], true)
+            TriggerClientEvent('hc_racing:client:LeaveRace', jSrc, { RaceId = CurrentRace }, true)
             if prevStatus == 'ongoing' then
                 scheduleRaceSync(CurrentRace, nil, 'leave')
             end
@@ -1194,13 +1282,16 @@ RegisterNetEvent('hc_racing:server:JoinRace', function(RaceData)
         local gridPos = computeGridPosition(Races[jRaceId], gridSlot)
         if not gridPos then
             JoiningPlayers[jCid] = nil
+            JoiningSourceMap[jSrc] = nil
             TriggerClientEvent('QBCore:Notify', jSrc, Lang:t('error.not_enough_checkpoints') .. '2', 'error')
+            TriggerClientEvent('hc_racing:client:JoinRejected', jSrc)
             return
         end
 
         -- Giữ chỗ ngay lập tức trước khi spawn xe để không ai lấy trùng GridSlot
         Races[jRaceId].Waiting = true
         Races[jRaceId].Racers[jCid] = {
+            Source = jSrc,
             Checkpoint = 0,
             Lap = 1,
             Finished = false,
@@ -1220,7 +1311,9 @@ RegisterNetEvent('hc_racing:server:JoinRace', function(RaceData)
             Races[jRaceId].Racers[jCid] = nil
             PlayerRaceMap[jSrc] = nil
             JoiningPlayers[jCid] = nil
+            JoiningSourceMap[jSrc] = nil
             TriggerClientEvent('QBCore:Notify', jSrc, Lang:t('error.vehicle_spawn_failed'), 'error')
+            TriggerClientEvent('hc_racing:client:JoinRejected', jSrc)
             return
         end
 
@@ -1235,7 +1328,24 @@ RegisterNetEvent('hc_racing:server:JoinRace', function(RaceData)
             Races[jRaceId].Racers[jCid] = nil
             PlayerRaceMap[jSrc] = nil
             JoiningPlayers[jCid] = nil
+            JoiningSourceMap[jSrc] = nil
             TriggerClientEvent('QBCore:Notify', jSrc, Lang:t('error.vehicle_spawn_failed'), 'error')
+            TriggerClientEvent('hc_racing:client:JoinRejected', jSrc)
+            return
+        end
+
+        -- Kiểm tra lại phòng trường hợp giải bị Admin huỷ/đóng ngay trong lúc spawn xe
+        if not Races[jRaceId] or not Races[jRaceId].Waiting or not Races[jRaceId].Racers[jCid] or not GetPlayerName(jSrc) then
+            if DoesEntityExist(vehicle) then DeleteEntity(vehicle) end
+            if Races[jRaceId] and Races[jRaceId].Racers then
+                Races[jRaceId].Racers[jCid] = nil
+            end
+            PlayerRaceMap[jSrc] = nil
+            JoiningPlayers[jCid] = nil
+            JoiningSourceMap[jSrc] = nil
+            if GetPlayerName(jSrc) then
+                TriggerClientEvent('hc_racing:client:JoinRejected', jSrc)
+            end
             return
         end
 
@@ -1249,9 +1359,23 @@ RegisterNetEvent('hc_racing:server:JoinRace', function(RaceData)
         RaceVehicles[jRaceId] = RaceVehicles[jRaceId] or {}
         RaceVehicles[jRaceId][jCid] = vehicle
         JoiningPlayers[jCid] = nil
+        JoiningSourceMap[jSrc] = nil
 
-        AvailableRaces[jAvailableKey].RaceData = Races[jRaceId]
-        TriggerClientEvent('hc_racing:client:JoinRace', jSrc, Races[jRaceId], jLaps, jRacerName, {
+        local raceObj = Races[jRaceId]
+        AvailableRaces[jAvailableKey].RaceData = raceObj
+        -- Chỉ gửi payload gọn nhẹ (không kèm danh sách 100 Racers / LastLeaderboard) xuống client
+        local clientRaceData = {
+            RaceId = raceObj.RaceId,
+            Creator = raceObj.Creator,
+            OrganizerCID = raceObj.OrganizerCID,
+            RaceName = raceObj.RaceName,
+            Checkpoints = raceObj.Checkpoints,
+            ActiveCheckpointCount = raceObj.ActiveCheckpointCount,
+            TimeLimit = raceObj.TimeLimit,
+            VehicleModel = raceObj.VehicleModel,
+            Distance = raceObj.Distance,
+        }
+        TriggerClientEvent('hc_racing:client:JoinRace', jSrc, clientRaceData, jLaps, jRacerName, {
             gridSlot = gridSlot,
             gridPos = gridPos,
             vehicleNetId = netId,
@@ -1271,8 +1395,8 @@ RegisterNetEvent('hc_racing:server:JoinRace', function(RaceData)
         src = src,
         citizenId = citizenId,
         raceId = RaceId,
-        laps = RaceData.Laps,
-        racerName = RaceData.RacerName,
+        laps = authoritativeLaps,
+        racerName = racerName,
         requiredVehicle = requiredVehicle,
     }
 
@@ -1294,6 +1418,12 @@ end)
 
 AddEventHandler('playerDropped', function()
     local src = source
+    local pendingCid = JoiningSourceMap[src]
+    JoiningSourceMap[src] = nil
+    if pendingCid then
+        JoiningPlayers[pendingCid] = nil
+    end
+
     local info = PlayerRaceMap[src]
     PlayerRaceMap[src] = nil
     if not info then return end
@@ -1315,41 +1445,66 @@ end)
 
 RegisterNetEvent('hc_racing:server:LeaveRace', function(RaceData)
     local src = source
+    local info = PlayerRaceMap[src]
     PlayerRaceMap[src] = nil
-    local Player = QBCore.Functions.GetPlayer(src)
-    if not Player then return end
-    local RacerName = RaceData.RacerName
-    local RaceName = RaceData.RaceName
-    if RaceData.RaceData then
-        RaceName = RaceData.RaceData.RaceName
+
+    local pendingCid = JoiningSourceMap[src]
+    JoiningSourceMap[src] = nil
+    if pendingCid then
+        JoiningPlayers[pendingCid] = nil
     end
 
-    local RaceId = GetRaceId(RaceName)
-    local AvailableKey = GetOpenedRaceKey(RaceData.RaceId)
-    if not AvailableKey or not Races[RaceData.RaceId] then
-        TriggerClientEvent('hc_racing:client:LeaveRace', src, RaceData)
-        RemoveRaceVehicle(RaceData.RaceId, Player.PlayerData.citizenid, true, 300)
+    local Player = QBCore.Functions.GetPlayer(src)
+    local citizenId = (Player and Player.PlayerData and Player.PlayerData.citizenid) or (info and info.citizenId) or pendingCid
+    if not citizenId then
+        TriggerClientEvent('hc_racing:client:LeaveRace', src, nil)
         return
     end
-    RemoveRaceVehicle(RaceData.RaceId, Player.PlayerData.citizenid, true, 300)
 
-    if NotFinished[RaceData.RaceId] ~= nil then
-        NotFinished[RaceData.RaceId][#NotFinished[RaceData.RaceId]+1] = {
-            TotalTime = "DNF",
-            BestLap = "DNF",
-            Holder = RacerName
-        }
-    else
-        NotFinished[RaceData.RaceId] = {}
-        NotFinished[RaceData.RaceId][#NotFinished[RaceData.RaceId]+1] = {
+    JoiningPlayers[citizenId] = nil
+
+    local RaceId = (info and info.raceId) or GetCurrentRace(citizenId)
+    if not RaceId and type(RaceData) == 'table' then
+        RaceId = RaceData.RaceId or (type(RaceData.RaceData) == 'table' and RaceData.RaceData.RaceId) or nil
+        if not RaceId then
+            local raceName = RaceData.RaceName or (type(RaceData.RaceData) == 'table' and RaceData.RaceData.RaceName) or nil
+            if raceName then
+                RaceId = GetRaceId(raceName)
+            end
+        end
+    end
+
+    local race = RaceId and Races[RaceId] or nil
+    local AvailableKey = RaceId and GetOpenedRaceKey(RaceId) or nil
+    if not RaceId or not AvailableKey or not race then
+        TriggerClientEvent('hc_racing:client:LeaveRace', src, nil)
+        if RaceId then
+            RemoveRaceVehicle(RaceId, citizenId, true, 300)
+        end
+        return
+    end
+
+    local racer = race.Racers and race.Racers[citizenId] or nil
+    local RacerName = (racer and racer.RacerName) or (type(RaceData) == 'table' and RaceData.RacerName) or GetPlayerName(src) or 'Tay đua'
+
+    RemoveRaceVehicle(RaceId, citizenId, true, 300)
+
+    -- Chỉ ghi DNF nếu giải đã thực sự xuất phát (rời lúc đang chờ trong hàng chờ không tính DNF)
+    if race.Started and racer and not racer.Finished then
+        NotFinished[RaceId] = NotFinished[RaceId] or {}
+        NotFinished[RaceId][#NotFinished[RaceId] + 1] = {
             TotalTime = "DNF",
             BestLap = "DNF",
             Holder = RacerName
         }
     end
-    Races[RaceId].Racers[Player.PlayerData.citizenid] = nil
+
+    if race.Racers then
+        race.Racers[citizenId] = nil
+    end
+
     local status = finalizeRaceIfComplete(RaceId)
-    TriggerClientEvent('hc_racing:client:LeaveRace', src, Races[RaceId])
+    TriggerClientEvent('hc_racing:client:LeaveRace', src, { RaceId = RaceId })
     if status == 'ongoing' then
         scheduleRaceSync(RaceId, nil, 'leave')
     end
@@ -1389,6 +1544,7 @@ RegisterNetEvent('hc_racing:server:SetupRace', function(RaceId, Laps, RacerName,
                 Races[RaceId].VehicleModel = vehicleModel
                 Races[RaceId].OrganizerCID = Player.PlayerData.citizenid
                 Races[RaceId].Waiting = true
+                Races[RaceId].FinishedCount = 0
                 RaceSessionTokens[RaceId] = (RaceSessionTokens[RaceId] or 0) + 1
                 local sessionToken = RaceSessionTokens[RaceId]
                 local allRaceData = {
@@ -1413,7 +1569,10 @@ RegisterNetEvent('hc_racing:server:SetupRace', function(RaceId, Laps, RacerName,
                         if not Races[RaceId] or not Races[RaceId].Waiting or Races[RaceId].Started or RaceSessionTokens[RaceId] ~= sessionToken then
                             return
                         end
-                        if count < 5 * 60 then
+                        -- Tạm dừng/reset đếm timeout 5 phút khi đang mở đăng ký [O] hoặc đang spawn xe để không bao giờ huỷ ngang giải
+                        if AnnouncedRaceId == RaceId or #SpawnQueue > 0 or SpawnWorkerRunning then
+                            count = 0
+                        elseif count < 5 * 60 then
                             count = count + 1
                         else
                             if AnnouncedRaceId == RaceId then
@@ -1422,12 +1581,12 @@ RegisterNetEvent('hc_racing:server:SetupRace', function(RaceId, Laps, RacerName,
                                 TriggerClientEvent('hc_racing:client:RegistrationClosed', -1)
                             end
                             local AvailableKey = GetOpenedRaceKey(RaceId)
-                            for cid, _ in pairs(Races[RaceId].Racers or {}) do
-                                local RacerData = QBCore.Functions.GetPlayerByCitizenId(cid)
-                                if RacerData ~= nil then
-                                    PlayerRaceMap[RacerData.PlayerData.source] = nil
-                                    TriggerClientEvent('QBCore:Notify', RacerData.PlayerData.source, Lang:t("error.race_timed_out"), 'error')
-                                    TriggerClientEvent('hc_racing:client:LeaveRace', RacerData.PlayerData.source, Races[RaceId])
+                            for cid, r in pairs(Races[RaceId].Racers or {}) do
+                                local rSrc = getRacerSource(r, cid)
+                                if rSrc then
+                                    PlayerRaceMap[rSrc] = nil
+                                    TriggerClientEvent('QBCore:Notify', rSrc, Lang:t("error.race_timed_out"), 'error')
+                                    TriggerClientEvent('hc_racing:client:LeaveRace', rSrc, { RaceId = RaceId })
                                     RemoveRaceVehicle(RaceId, cid, true, 300)
                                 else
                                     RemoveRaceVehicle(RaceId, cid, true)
@@ -1438,6 +1597,7 @@ RegisterNetEvent('hc_racing:server:SetupRace', function(RaceId, Laps, RacerName,
                             Races[RaceId].Racers = {}
                             Races[RaceId].Started = false
                             Races[RaceId].Waiting = false
+                            Races[RaceId].FinishedCount = 0
                             LastRaces[RaceId] = nil
                             NotFinished[RaceId] = nil
                             RaceResults[RaceId] = nil
@@ -1461,13 +1621,16 @@ end)
 RegisterNetEvent('hc_racing:server:UpdateRacerData', function(RaceId, Checkpoint, Lap, Finished)
     local src = source
     local Player = QBCore.Functions.GetPlayer(src)
-    if not Player or not Races[RaceId] then return end
+    if not Player or not RaceId or not Races[RaceId] or not Races[RaceId].Started then return end
     local CitizenId = Player.PlayerData.citizenid
-    if not Races[RaceId].Racers[CitizenId] then return end
+    local racer = Races[RaceId].Racers[CitizenId]
+    if not racer or racer.Finished then return end
 
-    Races[RaceId].Racers[CitizenId].Checkpoint = Checkpoint
-    Races[RaceId].Racers[CitizenId].Lap = Lap
-    Races[RaceId].Racers[CitizenId].Finished = Finished
+    racer.Checkpoint = tonumber(Checkpoint) or racer.Checkpoint
+    racer.Lap = tonumber(Lap) or racer.Lap
+    if Finished == true then
+        racer.Finished = true
+    end
 
     scheduleRaceSync(RaceId, 'racing', nil)
 end)
@@ -1489,6 +1652,7 @@ RegisterNetEvent('hc_racing:server:SaveRace', function(RaceData)
     end
 
     local Player = QBCore.Functions.GetPlayer(src)
+    if not Player or type(RaceData) ~= 'table' or type(RaceData.Checkpoints) ~= 'table' then return end
     local RaceId = GenerateRaceId()
     local Checkpoints = {}
     for k, v in pairs(RaceData.Checkpoints) do
@@ -1498,6 +1662,7 @@ RegisterNetEvent('hc_racing:server:SaveRace', function(RaceData)
         }
     end
 
+    local distance = math.ceil(tonumber(RaceData.RaceDistance) or 0)
     Races[RaceId] = {
         RaceName = RaceData.RaceName,
         Checkpoints = Checkpoints,
@@ -1507,12 +1672,12 @@ RegisterNetEvent('hc_racing:server:SaveRace', function(RaceData)
         RaceId = RaceId,
         Started = false,
         Waiting = false,
-        Distance = math.ceil(RaceData.RaceDistance),
+        Distance = distance,
         Racers = {},
         LastLeaderboard = {}
     }
     MySQL.Async.insert('INSERT INTO race_tracks (name, checkpoints, creatorid, creatorname, distance, raceid) VALUES (?, ?, ?, ?, ?, ?)',
-        {RaceData.RaceName, json.encode(Checkpoints), Player.PlayerData.citizenid, RaceData.RacerName, RaceData.RaceDistance, RaceId})
+        {RaceData.RaceName, json.encode(Checkpoints), Player.PlayerData.citizenid, RaceData.RacerName, distance, RaceId})
 end)
 
 -----------------------
@@ -1567,16 +1732,13 @@ function GetOpenedRaceKey(RaceId)
 end
 
 function GetCurrentRace(MyCitizenId)
-    local retval = nil
-    for RaceId, _ in pairs(Races) do
-        for cid, _ in pairs(Races[RaceId].Racers) do
-            if cid == MyCitizenId then
-                retval = RaceId
-                break
-            end
+    for RaceId, race in pairs(Races) do
+        local racer = race.Racers and race.Racers[MyCitizenId]
+        if racer and not racer.Finished then
+            return RaceId
         end
     end
-    return retval
+    return nil
 end
 
 function GetRaceId(name)
@@ -1619,7 +1781,12 @@ QBCore.Functions.CreateCallback('hc_racing:server:GetRacingData', function(sourc
 end)
 
 QBCore.Functions.CreateCallback('hc_racing:server:HasCreatedRace', function(source, cb)
-    cb(HasOpenedRace(QBCore.Functions.GetPlayer(source).PlayerData.citizenid))
+    local player = QBCore.Functions.GetPlayer(source)
+    if not player then
+        cb(false)
+        return
+    end
+    cb(HasOpenedRace(player.PlayerData.citizenid))
 end)
 
 QBCore.Functions.CreateCallback('hc_racing:server:IsAdmin', function(source, cb)
@@ -1631,8 +1798,12 @@ QBCore.Functions.CreateCallback('hc_racing:server:IsAuthorizedToCreateRaces', fu
 end)
 
 QBCore.Functions.CreateCallback('hc_racing:server:GetTrackData', function(source, cb, RaceId)
+    if not RaceId or not Races[RaceId] then
+        cb(nil, nil)
+        return
+    end
     local result = MySQL.Sync.fetchAll('SELECT * FROM players WHERE citizenid = ?', {Races[RaceId].Creator})
-    if result[1] ~= nil then
+    if result and result[1] ~= nil then
         result[1].charinfo = json.decode(result[1].charinfo)
         cb(Races[RaceId], result[1])
     else

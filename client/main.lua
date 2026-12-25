@@ -126,6 +126,8 @@ end)
 
 local RaceReturnData
 local JoinRequestPending = false
+local JoinSetupInProgress = false
+local countdownToken = 0
 local PlayerMetaDowned = false
 local GhostActive = false
 
@@ -146,6 +148,31 @@ end
 local GhostEndTime = 0
 local GhostThreadRunning = false
 local GhostAlphaEntities = {}
+
+local function disableCollisionsWithNearbyRaceVehicles(myVeh, raceId, targetCoords, radius)
+    if not myVeh or myVeh == 0 or not DoesEntityExist(myVeh) or not raceId then
+        return false
+    end
+    local refCoords = targetCoords and vector3(targetCoords.x, targetCoords.y, targetCoords.z) or GetEntityCoords(myVeh)
+    local checkRadius = radius or 20.0
+    local hasOverlapAtTarget = false
+    local vehicles = GetGamePool('CVehicle')
+    for i = 1, #vehicles do
+        local veh = vehicles[i]
+        if veh ~= myVeh and DoesEntityExist(veh) then
+            local vehCoords = GetEntityCoords(veh)
+            local dist = #(refCoords - vehCoords)
+            if dist <= checkRadius and Entity(veh).state.hc_race_id == raceId then
+                SetEntityNoCollisionEntity(myVeh, veh, true)
+                SetEntityNoCollisionEntity(veh, myVeh, true)
+                if dist < 3.5 then
+                    hasOverlapAtTarget = true
+                end
+            end
+        end
+    end
+    return hasOverlapAtTarget
+end
 
 local function resetGhostAlphas()
     for entity, _ in pairs(GhostAlphaEntities) do
@@ -184,15 +211,30 @@ local function enableGhostMode(durationSeconds)
 
         while GhostActive and RaceData.InRace do
             local now = GetGameTimer()
-            if GhostEndTime > 0 and now >= GhostEndTime then
-                GhostActive = false
-                break
-            end
-
             local ped = PlayerPedId()
             local myVeh = GetVehiclePedIsIn(ped, false)
 
-            if now - lastRefresh >= 250 then
+            -- Hết thời gian Ghost Mode: chờ tối đa 5s nếu vẫn còn xe khác chồng lấn thân xe (< 5m) để tránh dính/nổ xe
+            if GhostEndTime > 0 and now >= GhostEndTime then
+                local stillOverlapping = false
+                if myVeh ~= 0 and DoesEntityExist(myVeh) and (now - GhostEndTime) < 5000 then
+                    local myCoords = GetEntityCoords(myVeh)
+                    for i = 1, #otherVehicles do
+                        local otherVeh = otherVehicles[i]
+                        if DoesEntityExist(otherVeh) and #(myCoords - GetEntityCoords(otherVeh)) < 5.0 then
+                            stillOverlapping = true
+                            break
+                        end
+                    end
+                end
+                if not stillOverlapping then
+                    GhostActive = false
+                    break
+                end
+            end
+
+            -- Quét mỗi 100ms để kịp nhận diện xe mới spawn đè lên ô lưới khi 100 người vào liên tiếp
+            if now - lastRefresh >= 100 then
                 lastRefresh = now
                 otherVehicles = {}
                 local activeSet = {}
@@ -256,10 +298,12 @@ end
 local function CaptureRaceReturnPosition()
     local ped = PlayerPedId()
     local vehicle = GetVehiclePedIsIn(ped, false)
-    local entity = vehicle ~= 0 and vehicle or ped
+    local isDriver = vehicle ~= 0 and DoesEntityExist(vehicle) and GetPedInVehicleSeat(vehicle, -1) == ped
+    local entity = isDriver and vehicle or ped
     local coords = GetEntityCoords(entity)
     local vehicleNetId = nil
-    if vehicle ~= 0 and DoesEntityExist(vehicle) and NetworkGetEntityIsNetworked(vehicle) then
+    -- Chỉ lưu vehicleNetId khi người chơi thực sự là tài xế (ghế -1), tránh kéo xe của bạn khi ngồi ghế phụ
+    if isDriver and NetworkGetEntityIsNetworked(vehicle) then
         local netId = NetworkGetNetworkIdFromEntity(vehicle)
         if netId and netId ~= 0 then
             vehicleNetId = netId
@@ -370,12 +414,18 @@ function DeleteCheckpoint()
                 ClosestCheckpoint.pileright = nil
             end
 
-            for id, data in pairs(CreatorData.Checkpoints) do
+            for id, data in ipairs(CreatorData.Checkpoints) do
                 if id ~= RaceData.ClosestCheckpoint then
-                    NewCheckpoints[#NewCheckpoints+1] = data
+                    NewCheckpoints[#NewCheckpoints + 1] = data
                 end
             end
             CreatorData.Checkpoints = NewCheckpoints
+            for id, data in ipairs(CreatorData.Checkpoints) do
+                if data.blip then
+                    RemoveBlip(data.blip)
+                end
+                data.blip = CreateCheckpointBlip(data.coords, id)
+            end
         else
             QBCore.Functions.Notify(Lang:t("error.slow_down"), 'error')
         end
@@ -710,12 +760,14 @@ function showNonLoopParticle(dict, particleName, coords, scale, time)
     return particleHandle
 end
 
-function DoPilePfx()
-    if CurrentRaceData.Checkpoints[CurrentRaceData.CurrentCheckpoint] ~= nil then
+function DoPilePfx(checkpointIndex)
+    local idx = checkpointIndex or CurrentRaceData.CurrentCheckpoint
+    local cpData = idx and CurrentRaceData.Checkpoints[idx] or nil
+    if cpData ~= nil and cpData.offset ~= nil then
         local Timeout = 500
         local Size = 2.0
-        local left = showNonLoopParticle('core', 'ent_sht_flame', CurrentRaceData.Checkpoints[CurrentRaceData.CurrentCheckpoint].offset.left, Size)
-        local right = showNonLoopParticle('core', 'ent_sht_flame', CurrentRaceData.Checkpoints[CurrentRaceData.CurrentCheckpoint].offset.right, Size)
+        local left = showNonLoopParticle('core', 'ent_sht_flame', cpData.offset.left, Size)
+        local right = showNonLoopParticle('core', 'ent_sht_flame', cpData.offset.right, Size)
         if CurrentRaceData.Started then
             SendNUIMessage({ action = 'sound', sound = 'checkpoint' })
         end
@@ -727,9 +779,7 @@ function DoPilePfx()
     end
 end
 
-local
-
-function GetMaxDistance(OffsetCoords)
+local function GetMaxDistance(OffsetCoords)
     local Distance = #(vector3(OffsetCoords.left.x, OffsetCoords.left.y, OffsetCoords.left.z) - vector3(OffsetCoords.right.x, OffsetCoords.right.y, OffsetCoords.right.z))
     local Retval = 7.5
     if Distance > 20.0 then
@@ -874,15 +924,31 @@ function DeleteCurrentRaceCheckpoints()
     CurrentRaceData.RaceId = nil
     CurrentRaceData.RacerName = nil
     RaceData.InRace = false
+    JoinSetupInProgress = false
+    cachedArrowVeh = 0
+    countdownToken = countdownToken + 1
     wrongWaySince = 0
     setWrongWayState(false)
+    SetWaypointOff()
+    SendNUIMessage({ action = 'countdown', active = false })
     SendNUIMessage({ action = 'finishGrace', active = false })
     disableGhostMode()
     updateRaceHud(true)
 end
 
+local function updateBestLap()
+    local lapTime = tonumber(CurrentRaceData.RaceTime) or 0
+    if lapTime > 0 and (CurrentRaceData.BestLap == 0 or lapTime < CurrentRaceData.BestLap) then
+        CurrentRaceData.BestLap = lapTime
+    end
+end
+
 function FinishRace()
-    TriggerServerEvent('hc_racing:server:FinishPlayer', CurrentRaceData, CurrentRaceData.TotalTime, CurrentRaceData.TotalLaps, CurrentRaceData.BestLap)
+    local raceId = CurrentRaceData.RaceId
+    local totalTime = CurrentRaceData.TotalTime
+    local totalLaps = CurrentRaceData.TotalLaps
+    local bestLap = CurrentRaceData.BestLap
+    TriggerServerEvent('hc_racing:server:FinishPlayer', { RaceId = raceId }, totalTime, totalLaps, bestLap)
     DeleteCurrentRaceCheckpoints()
 end
 
@@ -966,19 +1032,19 @@ CreateThread(function()
             local isDead = isPlayerDowned(ped)
             local vehDestroyed = veh ~= 0 and (not IsVehicleDriveable(veh, false) or GetVehicleEngineHealth(veh) <= -300.0)
             if isDead or vehDestroyed then
-                local raceData = CurrentRaceData
+                local raceId = CurrentRaceData.RaceId
                 CurrentRaceData.Started = false
                 QBCore.Functions.Notify('Bạn đã gặp tai nạn/hỏng xe và bị loại khỏi cuộc đua.', 'error')
-                TriggerServerEvent('hc_racing:server:LeaveRace', raceData)
+                TriggerServerEvent('hc_racing:server:LeaveRace', { RaceId = raceId })
             elseif not IsInRequiredRaceVehicle() then
-                local raceData = CurrentRaceData
+                local raceId = CurrentRaceData.RaceId
                 CurrentRaceData.Started = false
                 if CurrentRaceData.VehicleModel and CurrentRaceData.VehicleModel ~= 'all' then
                     QBCore.Functions.Notify(Lang:t('error.vehicle_required') .. CurrentRaceData.VehicleModel, 'error')
                 else
                     QBCore.Functions.Notify(Lang:t('error.must_be_in_vehicle'), 'error')
                 end
-                TriggerServerEvent('hc_racing:server:LeaveRace', raceData)
+                TriggerServerEvent('hc_racing:server:LeaveRace', { RaceId = raceId })
             end
         end
 
@@ -1046,33 +1112,30 @@ CreateThread(function()
                             CurrentRaceData.CurrentCheckpoint = CurrentRaceData.CurrentCheckpoint + 1
                             SetNextRaceWaypoint(CurrentRaceData.CurrentCheckpoint + 1)
                             TriggerServerEvent('hc_racing:server:UpdateRacerData', CurrentRaceData.RaceId, CurrentRaceData.CurrentCheckpoint, CurrentRaceData.Lap, false)
-                            DoPilePfx()
+                            DoPilePfx(CurrentRaceData.CurrentCheckpoint)
                             PlaySound(-1, "SELECT", "HUD_FRONTEND_DEFAULT_SOUNDSET", 0, 0, 1)
                             SetBlipScale(CurrentRaceData.Checkpoints[CurrentRaceData.CurrentCheckpoint].blip, 0.6)
                             SetBlipScale(CurrentRaceData.Checkpoints[CurrentRaceData.CurrentCheckpoint + 1].blip, 1.0)
                         else
-                            DoPilePfx()
-                            PlaySound(-1, "SELECT", "HUD_FRONTEND_DEFAULT_SOUNDSET", 0, 0, 1)
                             CurrentRaceData.CurrentCheckpoint = CurrentRaceData.CurrentCheckpoint + 1
+                            DoPilePfx(cp)
+                            PlaySound(-1, "SELECT", "HUD_FRONTEND_DEFAULT_SOUNDSET", 0, 0, 1)
                             TriggerServerEvent('hc_racing:server:UpdateRacerData', CurrentRaceData.RaceId, CurrentRaceData.CurrentCheckpoint, CurrentRaceData.Lap, true)
                             FinishRace()
                         end
                     else
                         if CurrentRaceData.CurrentCheckpoint + 1 > #CurrentRaceData.Checkpoints then
                             if CurrentRaceData.Lap + 1 > CurrentRaceData.TotalLaps then
-                                DoPilePfx()
+                                updateBestLap()
+                                DoPilePfx(cp)
                                 PlaySound(-1, "SELECT", "HUD_FRONTEND_DEFAULT_SOUNDSET", 0, 0, 1)
                                 CurrentRaceData.CurrentCheckpoint = CurrentRaceData.CurrentCheckpoint + 1
                                 TriggerServerEvent('hc_racing:server:UpdateRacerData', CurrentRaceData.RaceId, CurrentRaceData.CurrentCheckpoint, CurrentRaceData.Lap, true)
                                 FinishRace()
                             else
-                                DoPilePfx()
+                                DoPilePfx(cp)
                                 PlaySound(-1, "SELECT", "HUD_FRONTEND_DEFAULT_SOUNDSET", 0, 0, 1)
-                                if CurrentRaceData.RaceTime < CurrentRaceData.BestLap then
-                                    CurrentRaceData.BestLap = CurrentRaceData.RaceTime
-                                elseif CurrentRaceData.BestLap == 0 then
-                                    CurrentRaceData.BestLap = CurrentRaceData.RaceTime
-                                end
+                                updateBestLap()
                                 CurrentRaceData.RaceTime = 0
                                 CurrentRaceData.Lap = CurrentRaceData.Lap + 1
                                 CurrentRaceData.CurrentCheckpoint = 1
@@ -1092,7 +1155,7 @@ CreateThread(function()
                                 SetBlipScale(CurrentRaceData.Checkpoints[#CurrentRaceData.Checkpoints].blip, 0.6)
                                 SetBlipScale(CurrentRaceData.Checkpoints[1].blip, 1.0)
                             end
-                            DoPilePfx()
+                            DoPilePfx(CurrentRaceData.CurrentCheckpoint)
                             PlaySound(-1, "SELECT", "HUD_FRONTEND_DEFAULT_SOUNDSET", 0, 0, 1)
                         end
                     end
@@ -1101,9 +1164,16 @@ CreateThread(function()
                 -- Khóa phím F (xuống xe) khi xe đang đóng băng chờ xuất phát trong hàng chờ
                 DisableControlAction(0, 75, true)
                 DisableControlAction(27, 75, true)
-                local data = CurrentRaceData.Checkpoints[CurrentRaceData.CurrentCheckpoint]
-                if data and data.coords then
-                    DrawMarker(4, data.coords.x, data.coords.y, data.coords.z + 1.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.9, 1.5, 1.5, 255, 255, 255, 255, 0, 1, 0, 0, 0, 0, 0)
+                if not JoinSetupInProgress and isPlayerDowned(ped) then
+                    local raceId = CurrentRaceData.RaceId
+                    CurrentRaceData.RaceName = nil
+                    QBCore.Functions.Notify('Bạn đang bị thương/gục và đã bị loại khỏi hàng chờ đua.', 'error')
+                    TriggerServerEvent('hc_racing:server:LeaveRace', { RaceId = raceId })
+                else
+                    local data = CurrentRaceData.Checkpoints[CurrentRaceData.CurrentCheckpoint]
+                    if data and data.coords then
+                        DrawMarker(4, data.coords.x, data.coords.y, data.coords.z + 1.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.9, 1.5, 1.5, 255, 255, 255, 255, 0, 1, 0, 0, 0, 0, 0)
+                    end
                 end
             end
         else
@@ -1150,6 +1220,13 @@ AddEventHandler('onResourceStop', function(resource)
     if resource == GetCurrentResourceName() then
         disableGhostMode()
         DeleteAllCheckpoints()
+        local ped = PlayerPedId()
+        local veh = GetVehiclePedIsIn(ped, false)
+        if veh ~= 0 and DoesEntityExist(veh) then
+            FreezeEntityPosition(veh, false)
+            SetEntityInvincible(veh, false)
+        end
+        FreezeEntityPosition(ped, false)
     end
 end)
 
@@ -1165,9 +1242,18 @@ RegisterNetEvent('hc_racing:client:StartRaceEditor', function(RaceName, RacerNam
     end
 end)
 
+RegisterNetEvent('hc_racing:client:JoinRejected', function()
+    JoinRequestPending = false
+    JoinSetupInProgress = false
+    if not RaceData.InRace then
+        RaceReturnData = nil
+    end
+end)
+
 RegisterNetEvent('hc_racing:client:JoinRace', function(Data, Laps, RacerName, spawnInfo)
     if not RaceData.InRace then
         JoinRequestPending = false
+        JoinSetupInProgress = true
         lastPlayerRank = nil
         resultsHideToken = resultsHideToken + 1
         lib.hideTextUI()
@@ -1219,15 +1305,20 @@ RegisterNetEvent('hc_racing:client:JoinRace', function(Data, Laps, RacerName, sp
                     NetworkRequestControlOfEntity(vehicle)
                     Wait(0)
                 end
+                -- Tắt va chạm với toàn bộ xe đua đang đậu ở ô lưới TRƯỚC khi đặt xe xuống để không bật/nhảy lên nóc nhau
+                local slotOccupied = disableCollisionsWithNearbyRaceVehicles(vehicle, Data.RaceId, targetCoords, 25.0)
                 SetEntityCoordsNoOffset(vehicle, targetCoords.x, targetCoords.y, placeZ, false, false, false)
                 SetEntityHeading(vehicle, heading)
-                SetVehicleOnGroundProperly(vehicle)
+                if not slotOccupied then
+                    SetVehicleOnGroundProperly(vehicle)
+                end
                 SetVehicleFixed(vehicle)
                 SetVehicleEngineHealth(vehicle, 1000.0)
                 SetVehicleBodyHealth(vehicle, 1000.0)
                 SetVehicleFuelLevel(vehicle, 100.0)
                 Entity(vehicle).state:set('fuel', 100.0, true)
                 SetPedIntoVehicle(ped, vehicle, -1)
+                disableCollisionsWithNearbyRaceVehicles(vehicle, Data.RaceId, targetCoords, 25.0)
                 FreezeEntityPosition(vehicle, true)
                 SetEntityInvincible(vehicle, true)
             else
@@ -1236,7 +1327,9 @@ RegisterNetEvent('hc_racing:client:JoinRace', function(Data, Laps, RacerName, sp
             end
         end
 
+        JoinSetupInProgress = false
     else
+        JoinSetupInProgress = false
         QBCore.Functions.Notify(Lang:t("error.already_in_race"), 'error')
     end
 end)
@@ -1262,6 +1355,10 @@ local function ReturnPlayerToOriginalPosition(notifyText)
         RequestCollisionAtCoord(coords.x, coords.y, coords.z)
         SetEntityCoordsNoOffset(ped, coords.x, coords.y, coords.z, false, false, false)
         SetEntityHeading(ped, heading)
+        for _ = 1, 25 do
+            if HasCollisionLoadedAroundEntity(ped) then break end
+            Wait(20)
+        end
 
         local returnVehicle = 0
         if returnNetId and returnNetId ~= 0 then
@@ -1274,7 +1371,13 @@ local function ReturnPlayerToOriginalPosition(notifyText)
             end
         end
 
-        if returnVehicle ~= 0 and returnVehicle ~= currentVehicle and DoesEntityExist(returnVehicle) then
+        -- Chỉ đưa người chơi lại vào xe cũ nếu ghế lái đang trống (tránh kéo/cướp xe khi người khác đang lái)
+        if returnVehicle ~= 0 and returnVehicle ~= currentVehicle and DoesEntityExist(returnVehicle) and IsVehicleSeatFree(returnVehicle, -1) then
+            for _ = 1, 15 do
+                if NetworkHasControlOfEntity(returnVehicle) then break end
+                NetworkRequestControlOfEntity(returnVehicle)
+                Wait(0)
+            end
             SetEntityCoords(returnVehicle, coords.x, coords.y, coords.z, false, false, false, false)
             SetEntityHeading(returnVehicle, heading)
             SetPedIntoVehicle(ped, returnVehicle, -1)
@@ -1340,13 +1443,19 @@ RegisterNetEvent('hc_racing:client:EndRace', function(RaceId)
 end)
 
 RegisterNetEvent('hc_racing:client:JoinAnnouncedRace', function(raceData, racerName)
-    if not raceData or not raceData.RaceData then return end
-    if CurrentRaceData.RaceId then
+    local raceId = type(raceData) == 'table' and raceData.RaceId or nil
+    if not raceId then
+        JoinRequestPending = false
+        return
+    end
+    if CurrentRaceData.RaceId or RaceData.InRace then
+        JoinRequestPending = false
         QBCore.Functions.Notify('Bạn đang ở trong một cuộc đua rồi.', 'error')
         return
     end
-    raceData.RacerName = racerName
-    TriggerServerEvent('hc_racing:server:JoinRace', raceData)
+    -- Chỉ lưu tọa độ quay về khi chắc chắn có giải đang mở và người chơi chuẩn bị vào hàng chờ
+    CaptureRaceReturnPosition()
+    TriggerServerEvent('hc_racing:server:JoinRace', { RaceId = raceId, RacerName = racerName })
 end)
 
 RegisterCommand('+hc_join_race', function()
@@ -1357,7 +1466,6 @@ RegisterCommand('+hc_join_race', function()
     end
     JoinRequestPending = true
     SetTimeout(3000, function() JoinRequestPending = false end)
-    if not CurrentRaceData.RaceId then CaptureRaceReturnPosition() end
     TriggerServerEvent('hc_racing:server:JoinAnnouncedRace')
 end, false)
 RegisterCommand('-hc_join_race', function() end, false)
@@ -1433,80 +1541,107 @@ end)
 RegisterNetEvent('hc_racing:client:RaceTimeExpired', function()
     if CurrentRaceData.RaceId then
         QBCore.Functions.Notify(Lang:t('error.race_time_expired'), 'error')
-        TriggerServerEvent('hc_racing:server:LeaveRace', CurrentRaceData)
     end
 end)
 
 RegisterNetEvent('hc_racing:client:RaceCountdown', function(Seconds)
+    countdownToken = countdownToken + 1
+    local myToken = countdownToken
     local initialCountdown = math.max(1, math.floor(tonumber(Seconds) or 10))
-    Countdown = initialCountdown
+    local countdown = initialCountdown
+
+    -- Chờ tối đa 2s nếu tay đua vừa vào ở giây cuối và client vẫn đang stream xe / đặt vào ghế lái
+    local waited = 0
+    while (JoinSetupInProgress or not CurrentRaceData.RaceId) and waited < 2000 do
+        if countdownToken ~= myToken then return end
+        Wait(50)
+        waited = waited + 50
+    end
+
+    if countdownToken ~= myToken or CurrentRaceData.RaceId == nil then
+        return
+    end
+
+    if isPlayerDowned(PlayerPedId()) then
+        QBCore.Functions.Notify('Bạn đang bị thương/gục và đã bị loại khỏi cuộc đua.', 'error')
+        TriggerServerEvent('hc_racing:server:LeaveRace', { RaceId = CurrentRaceData.RaceId })
+        return
+    end
+
     if not IsInRequiredRaceVehicle() then
         if CurrentRaceData.VehicleModel and CurrentRaceData.VehicleModel ~= 'all' then
             QBCore.Functions.Notify(Lang:t('error.vehicle_required') .. CurrentRaceData.VehicleModel, 'error')
         else
             QBCore.Functions.Notify(Lang:t('error.must_be_in_vehicle'), 'error')
         end
-        TriggerServerEvent('hc_racing:server:LeaveRace', CurrentRaceData)
+        TriggerServerEvent('hc_racing:server:LeaveRace', { RaceId = CurrentRaceData.RaceId })
         return
     end
-    if CurrentRaceData.RaceId ~= nil then
-        while Countdown ~= 0 do
-            if CurrentRaceData.RaceName ~= nil then
-                SendNUIMessage({
-                    action = 'countdown',
-                    active = true,
-                    value  = Countdown,
-                    max    = initialCountdown
-                })
-                if Countdown == initialCountdown then
-                    PlaySound(-1, "slow", "SHORT_PLAYER_SWITCH_SOUND_SET", 0, 0, 1)
-                    SendNUIMessage({ action = 'sound', sound = 'countdown' })
-                elseif Countdown <= 5 then
-                    PlaySound(-1, "slow", "SHORT_PLAYER_SWITCH_SOUND_SET", 0, 0, 1)
-                    SendNUIMessage({ action = 'sound', sound = 'countdown' })
-                end
-                Countdown = Countdown - 1
-                FreezeEntityPosition(GetVehiclePedIsIn(PlayerPedId(), true), true)
-            else
-                SendNUIMessage({ action = 'countdown', active = false })
-                break
-            end
-            Wait(1000)
-        end
-        if CurrentRaceData.RaceName ~= nil then
-            local nextCheckpoint = SetNextRaceWaypoint(CurrentRaceData.CurrentCheckpoint + 1)
-            SendNUIMessage({ action = 'countdown', active = true, value = 'GO', max = initialCountdown })
-            SendNUIMessage({ action = 'sound', sound = 'go' })
-            SetTimeout(1300, function()
-                SendNUIMessage({ action = 'countdown', active = false })
-            end)
-            if nextCheckpoint then
-                SetBlipScale(CurrentRaceData.Checkpoints[nextCheckpoint].blip, 1.0)
-            end
-            local goVeh = GetVehiclePedIsIn(PlayerPedId(), true)
-            if goVeh ~= 0 and DoesEntityExist(goVeh) then
-                FreezeEntityPosition(goVeh, false)
-                SetEntityInvincible(goVeh, false)
-            end
-            local ghostSecs = tonumber(Config.GhostDurationSeconds) or 15
-            if ghostSecs > 0 then
-                enableGhostMode(ghostSecs)
-            else
-                disableGhostMode()
-            end
-            DoPilePfx()
-            local pdata = QBCore.Functions.GetPlayerData()
-            local md = pdata and pdata.metadata or {}
-            PlayerMetaDowned = (md.isdead == true) or (md.inlaststand == true)
-            CurrentRaceData.Started = true
-            Countdown = 10
-        else
+
+    while countdown > 0 do
+        if countdownToken ~= myToken or CurrentRaceData.RaceName == nil then
             SendNUIMessage({ action = 'countdown', active = false })
-            FreezeEntityPosition(GetVehiclePedIsIn(PlayerPedId(), true), false)
-            Countdown = 10
+            return
         end
+        if isPlayerDowned(PlayerPedId()) then
+            SendNUIMessage({ action = 'countdown', active = false })
+            QBCore.Functions.Notify('Bạn đang bị thương/gục và đã bị loại khỏi cuộc đua.', 'error')
+            TriggerServerEvent('hc_racing:server:LeaveRace', { RaceId = CurrentRaceData.RaceId })
+            return
+        end
+
+        SendNUIMessage({
+            action = 'countdown',
+            active = true,
+            value  = countdown,
+            max    = initialCountdown
+        })
+        if countdown == initialCountdown or countdown <= 5 then
+            PlaySound(-1, "slow", "SHORT_PLAYER_SWITCH_SOUND_SET", 0, 0, 1)
+            SendNUIMessage({ action = 'sound', sound = 'countdown' })
+        end
+        countdown = countdown - 1
+        local freezeVeh = GetVehiclePedIsIn(PlayerPedId(), false)
+        if freezeVeh ~= 0 and DoesEntityExist(freezeVeh) then
+            FreezeEntityPosition(freezeVeh, true)
+        end
+        Wait(1000)
+    end
+
+    if countdownToken == myToken and CurrentRaceData.RaceName ~= nil then
+        local nextCheckpoint = SetNextRaceWaypoint(CurrentRaceData.CurrentCheckpoint + 1)
+        SendNUIMessage({ action = 'countdown', active = true, value = 'GO', max = initialCountdown })
+        SendNUIMessage({ action = 'sound', sound = 'go' })
+        SetTimeout(1300, function()
+            if countdownToken == myToken then
+                SendNUIMessage({ action = 'countdown', active = false })
+            end
+        end)
+        if nextCheckpoint then
+            SetBlipScale(CurrentRaceData.Checkpoints[nextCheckpoint].blip, 1.0)
+        end
+        local goVeh = GetVehiclePedIsIn(PlayerPedId(), false)
+        if goVeh ~= 0 and DoesEntityExist(goVeh) then
+            FreezeEntityPosition(goVeh, false)
+            SetEntityInvincible(goVeh, false)
+        end
+        local ghostSecs = tonumber(Config.GhostDurationSeconds) or 15
+        if ghostSecs > 0 then
+            enableGhostMode(ghostSecs)
+        else
+            disableGhostMode()
+        end
+        DoPilePfx(1)
+        local pdata = QBCore.Functions.GetPlayerData()
+        local md = pdata and pdata.metadata or {}
+        PlayerMetaDowned = (md.isdead == true) or (md.inlaststand == true)
+        CurrentRaceData.Started = true
     else
-        QBCore.Functions.Notify(Lang:t("error.already_in_race"), 'error')
+        SendNUIMessage({ action = 'countdown', active = false })
+        local unfreezeVeh = GetVehiclePedIsIn(PlayerPedId(), false)
+        if unfreezeVeh ~= 0 and DoesEntityExist(unfreezeVeh) then
+            FreezeEntityPosition(unfreezeVeh, false)
+        end
     end
 end)
 
@@ -1577,7 +1712,7 @@ RegisterCommand('roidua', function()
         QBCore.Functions.Notify(Lang:t('error.not_in_race'), 'error')
         return
     end
-    TriggerServerEvent('hc_racing:server:LeaveRace', CurrentRaceData)
+    TriggerServerEvent('hc_racing:server:LeaveRace', { RaceId = CurrentRaceData.RaceId })
 end, false)
 
 RegisterNetEvent('hc_racing:Client:CurrentRaceMenu', function()
@@ -1622,9 +1757,10 @@ RegisterNetEvent('hc_racing:Client:AvailableRacesMenu', function()
                                 title = 'Tham gia đua',
                                 icon = 'car',
                                 onSelect = function()
-                                    CaptureRaceReturnPosition()
-                                    entry.RacerName = RacerMenuName
-                                    TriggerServerEvent('hc_racing:server:JoinRace', entry)
+                                    if not RaceData.InRace then
+                                        CaptureRaceReturnPosition()
+                                    end
+                                    TriggerServerEvent('hc_racing:server:JoinRace', { RaceId = route.RaceId, RacerName = RacerMenuName })
                                 end
                             }
                         end
@@ -1666,7 +1802,7 @@ RegisterNetEvent('hc_racing:Client:SetupRaceMenu', function()
     QBCore.Functions.TriggerCallback('hc_racing:server:GetListedRaces', function(races)
         local options = {}
         for id, track in pairs(races or {}) do
-            if not track.Waiting then
+            if not track.Waiting and not track.Started then
                 local checkpointCount = #(track.Checkpoints or {})
                 local label = string.format('%s — %s chốt — %sm', track.RaceName, checkpointCount, track.Distance)
                 options[#options + 1] = { value = id, label = label }
@@ -1746,7 +1882,6 @@ RegisterNetEvent('hc_racing:Client:SetupRaceMenu', function()
             return
         end
 
-        CaptureRaceReturnPosition()
         TriggerServerEvent('hc_racing:server:SetupRace', input[1], math.floor(input[2]), RacerMenuName, math.floor(input[4]), math.floor(input[5]), math.floor(input[3]), vehicleModel)
     end)
 end)
