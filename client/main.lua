@@ -295,6 +295,33 @@ local function enableGhostMode(durationSeconds)
     end)
 end
 
+local function extendGhostMode(durationSeconds)
+    local secs = tonumber(durationSeconds) or 0
+    if secs <= 0 then return end
+    if GhostActive and GhostEndTime > 0 then
+        local targetEnd = GetGameTimer() + math.floor(secs * 1000)
+        if targetEnd > GhostEndTime then
+            GhostEndTime = targetEnd
+        end
+    elseif not GhostActive then
+        enableGhostMode(secs)
+    end
+end
+
+local lastVehicleResetTime = 0
+local resetKeyHeld = false
+local resetHoldToken = 0
+local resetTextUiVisible = false
+
+local function cancelVehicleResetHold()
+    resetKeyHeld = false
+    resetHoldToken = resetHoldToken + 1
+    if resetTextUiVisible then
+        resetTextUiVisible = false
+        lib.hideTextUI()
+    end
+end
+
 local function CaptureRaceReturnPosition()
     local ped = PlayerPedId()
     local vehicle = GetVehiclePedIsIn(ped, false)
@@ -927,6 +954,8 @@ function DeleteCurrentRaceCheckpoints()
     JoinSetupInProgress = false
     cachedArrowVeh = 0
     countdownToken = countdownToken + 1
+    lastVehicleResetTime = 0
+    cancelVehicleResetHold()
     wrongWaySince = 0
     setWrongWayState(false)
     SetWaypointOff()
@@ -1218,6 +1247,7 @@ end)
 
 AddEventHandler('onResourceStop', function(resource)
     if resource == GetCurrentResourceName() then
+        cancelVehicleResetHold()
         disableGhostMode()
         DeleteAllCheckpoints()
         local ped = PlayerPedId()
@@ -1254,6 +1284,8 @@ RegisterNetEvent('hc_racing:client:JoinRace', function(Data, Laps, RacerName, sp
     if not RaceData.InRace then
         JoinRequestPending = false
         JoinSetupInProgress = true
+        lastVehicleResetTime = 0
+        cancelVehicleResetHold()
         lastPlayerRank = nil
         resultsHideToken = resultsHideToken + 1
         lib.hideTextUI()
@@ -1470,6 +1502,162 @@ RegisterCommand('+hc_join_race', function()
 end, false)
 RegisterCommand('-hc_join_race', function() end, false)
 RegisterKeyMapping('+hc_join_race', 'Tham gia cuộc đua đang mở', 'keyboard', 'O')
+
+local function canResetRaceVehicle(notifyIfBlocked)
+    if Config.ResetVehicleEnabled == false then
+        if notifyIfBlocked then
+            QBCore.Functions.Notify('Tính năng cứu hộ xe hiện đang tắt.', 'error')
+        end
+        return false
+    end
+    if not RaceData.InRace or not CurrentRaceData.Started or not CurrentRaceData.RaceId or JoinSetupInProgress then
+        if notifyIfBlocked then
+            QBCore.Functions.Notify('Chỉ có thể cứu hộ xe khi cuộc đua đã bắt đầu.', 'error')
+        end
+        return false
+    end
+
+    local ped = PlayerPedId()
+    if isPlayerDowned(ped) then
+        if notifyIfBlocked then
+            QBCore.Functions.Notify('Bạn đang bị thương/gục, không thể cứu hộ xe.', 'error')
+        end
+        return false
+    end
+
+    local veh = GetVehiclePedIsIn(ped, false)
+    if not IsInRequiredRaceVehicle() or veh == 0 or not DoesEntityExist(veh) then
+        if notifyIfBlocked then
+            QBCore.Functions.Notify('Bạn phải ngồi ở ghế lái xe đua để cứu hộ.', 'error')
+        end
+        return false
+    end
+
+    if not IsVehicleDriveable(veh, false) or GetVehicleEngineHealth(veh) <= -300.0 then
+        if notifyIfBlocked then
+            QBCore.Functions.Notify('Xe đã hỏng nặng, không thể cứu hộ.', 'error')
+        end
+        return false
+    end
+
+    local cooldownMs = math.max(1000, math.floor((tonumber(Config.ResetVehicleCooldownSeconds) or 8) * 1000))
+    local now = GetGameTimer()
+    if lastVehicleResetTime > 0 and (now - lastVehicleResetTime) < cooldownMs then
+        local rem = math.ceil((cooldownMs - (now - lastVehicleResetTime)) / 1000)
+        if notifyIfBlocked then
+            QBCore.Functions.Notify(('Vui lòng chờ %ss nữa để cứu hộ xe.'):format(rem), 'error')
+        end
+        return false
+    end
+
+    local checkpoints = CurrentRaceData.Checkpoints or {}
+    if #checkpoints == 0 then
+        return false
+    end
+    return true, veh
+end
+
+local function resetRaceVehicleToCheckpoint(notifyIfBlocked)
+    local ok, veh = canResetRaceVehicle(notifyIfBlocked)
+    if not ok or not veh then return false end
+
+    local checkpoints = CurrentRaceData.Checkpoints or {}
+    local cpCount = #checkpoints
+    local lastCpIdx = math.max(1, math.min(tonumber(CurrentRaceData.CurrentCheckpoint) or 1, cpCount))
+    local lastCp = checkpoints[lastCpIdx]
+    if not lastCp or not lastCp.coords then return false end
+
+    local nextCpIdx = lastCpIdx + 1
+    if nextCpIdx > cpCount then
+        nextCpIdx = 1
+    end
+    local nextCp = checkpoints[nextCpIdx]
+
+    local target = lastCp.coords
+    local heading = GetEntityHeading(veh)
+    if nextCp and nextCp.coords then
+        heading = GetHeadingFromVector_2d(nextCp.coords.x - target.x, nextCp.coords.y - target.y)
+    end
+
+    lastVehicleResetTime = GetGameTimer()
+    RequestCollisionAtCoord(target.x, target.y, target.z)
+    local foundGround, groundZ = GetGroundZFor_3dCoord(target.x, target.y, target.z + 2.5, false)
+    local placeZ = foundGround and (groundZ + 0.35) or (target.z + 0.4)
+
+    for _ = 1, 15 do
+        if NetworkHasControlOfEntity(veh) then break end
+        NetworkRequestControlOfEntity(veh)
+        Wait(0)
+    end
+
+    -- Tắt va chạm với xe đua gần chốt trước khi đặt xe để không va chạm/nổ xe với người phía sau
+    local slotOccupied = disableCollisionsWithNearbyRaceVehicles(veh, CurrentRaceData.RaceId, target, 25.0)
+    SetEntityVelocity(veh, 0.0, 0.0, 0.0)
+    SetVehicleForwardSpeed(veh, 0.0)
+    SetEntityCoordsNoOffset(veh, target.x, target.y, placeZ, false, false, false)
+    SetEntityRotation(veh, 0.0, 0.0, heading, 2, true)
+    SetEntityHeading(veh, heading)
+    if not slotOccupied then
+        SetVehicleOnGroundProperly(veh)
+    end
+    disableCollisionsWithNearbyRaceVehicles(veh, CurrentRaceData.RaceId, target, 25.0)
+
+    local ghostSecs = tonumber(Config.ResetVehicleGhostSeconds) or 3
+    if ghostSecs > 0 then
+        extendGhostMode(ghostSecs)
+    end
+
+    wrongWaySince = 0
+    setWrongWayState(false)
+    QBCore.Functions.Notify(('Đã cứu hộ xe về chốt #%s.'):format(lastCpIdx), 'primary')
+    return true
+end
+
+RegisterCommand('+hc_reset_race_vehicle', function()
+    if Config.ResetVehicleEnabled == false then return end
+    if not RaceData.InRace or not CurrentRaceData.Started then return end
+    if resetKeyHeld then return end
+
+    local ok = canResetRaceVehicle(true)
+    if not ok then return end
+
+    resetKeyHeld = true
+    resetHoldToken = resetHoldToken + 1
+    local myToken = resetHoldToken
+    local holdMs = math.max(300, math.floor((tonumber(Config.ResetVehicleHoldSeconds) or 1.5) * 1000))
+    local startAt = GetGameTimer()
+
+    CreateThread(function()
+        while resetKeyHeld and resetHoldToken == myToken do
+            if not RaceData.InRace or not CurrentRaceData.Started or isPlayerDowned(PlayerPedId()) or not IsInRequiredRaceVehicle() then
+                cancelVehicleResetHold()
+                return
+            end
+            local elapsed = GetGameTimer() - startAt
+            local remainSec = math.max(0, (holdMs - elapsed) / 1000.0)
+            if elapsed >= holdMs then
+                cancelVehicleResetHold()
+                resetRaceVehicleToCheckpoint(true)
+                return
+            end
+            resetTextUiVisible = true
+            lib.showTextUI(('[R] Đang cứu hộ xe về chốt gần nhất... %.1fs'):format(remainSec), {
+                position = 'bottom-center',
+                icon = 'rotate-left',
+            })
+            Wait(100)
+        end
+    end)
+end, false)
+
+RegisterCommand('-hc_reset_race_vehicle', function()
+    cancelVehicleResetHold()
+end, false)
+RegisterKeyMapping('+hc_reset_race_vehicle', 'Giữ để cứu hộ xe đua về checkpoint gần nhất', 'keyboard', 'R')
+
+RegisterCommand('resetxe', function()
+    resetRaceVehicleToCheckpoint(true)
+end, false)
 
 RegisterNetEvent('hc_racing:client:SyncRaceUI', function(payload)
     if type(payload) ~= 'table' then return end

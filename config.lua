@@ -49,4 +49,8 @@ Config.LeaderboardMaxRows = 10 -- Số dòng tối đa gửi lên UI Hàng chờ
 Config.FinishGraceSeconds = 30 -- Đếm ngược kết thúc sau khi Top 1 về đích (0 = tắt)
 Config.EnableGuidanceArrow = true -- Bật mũi tên 3D trên nóc xe chỉ hướng tới Checkpoint tiếp theo
 Config.WrongWaySeconds = 2.0 -- Đi ngược hướng liên tục bao nhiêu giây mới bật cảnh báo
+Config.ResetVehicleEnabled = true -- Bật tính năng giữ phím R hoặc lệnh /resetxe để cứu hộ xe về checkpoint gần nhất
+Config.ResetVehicleHoldSeconds = 1.5 -- Thời gian nhấn giữ phím R để cứu hộ xe (giây)
+Config.ResetVehicleCooldownSeconds = 8 -- Thời gian chờ giữa 2 lần cứu hộ xe (giây)
+Config.ResetVehicleGhostSeconds = 3 -- Số giây bật Ghost Mode sau khi cứu hộ để tránh cản xe phía sau
 
