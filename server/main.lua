@@ -1,7 +1,7 @@
 -----------------------
 ----   Variables   ----
 -----------------------
-local DISCORD_BOT_TOKEN = 'MTU3ODA3NjMwMDIyNzI0ODI2OA.GPyEDV.g8_GnUc3-ksA4H7ZkKFT9EaHznMitBT5jbAP70'
+local DISCORD_BOT_TOKEN = ''
 local QBCore = exports['qb-core']:GetCoreObject()
 local Races = {}
 local AvailableRaces = {}
@@ -866,9 +866,39 @@ end
 -----------------------
 ----   Threads     ----
 -----------------------
+local function ensureDatabase()
+    local existing = MySQL.Sync.fetchAll("SHOW TABLES LIKE 'race_tracks'", {})
+    local tableExists = existing and existing[1] ~= nil
+
+    local createQuery = [[
+        CREATE TABLE IF NOT EXISTS `race_tracks` (
+            `id` int(11) NOT NULL AUTO_INCREMENT,
+            `name` varchar(50) DEFAULT NULL,
+            `checkpoints` text DEFAULT NULL,
+            `records` text DEFAULT NULL,
+            `creatorid` varchar(50) DEFAULT NULL,
+            `creatorname` varchar(50) DEFAULT NULL,
+            `distance` int(11) DEFAULT NULL,
+            `raceid` varchar(50) DEFAULT NULL,
+            PRIMARY KEY (`id`)
+        ) ENGINE=InnoDB AUTO_INCREMENT=1 DEFAULT CHARSET=utf8mb4
+    ]]
+
+    if MySQL.query and MySQL.query.await then
+        MySQL.query.await(createQuery)
+    else
+        MySQL.Sync.execute(createQuery, {})
+    end
+
+    if not tableExists then
+        print('[hc_racing] Đã tự động tạo bảng `race_tracks` trong database.')
+    end
+end
+
 MySQL.ready(function ()
+    ensureDatabase()
     local races = MySQL.Sync.fetchAll('SELECT * FROM race_tracks', {})
-    if races[1] ~= nil then
+    if races and races[1] ~= nil then
         for _, v in pairs(races) do
             local Records = {}
             if v.records ~= nil then
